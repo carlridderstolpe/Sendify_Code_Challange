@@ -1,0 +1,7 @@
+<Solution>
+  <Project Path="Sendify.Domain/Sendify.Domain.csproj" />
+  <Project Path="Sendify.McpServer.Tests/Sendify.McpServer.Tests.csproj" />
+  <Project Path="Sendify.McpServer/Sendify.McpServer.csproj" />
+  <Project Path="Sendify.Tracking.Tests/Sendify.Tracking.Tests.csproj" />
+  <Project Path="Sendify.Tracking/Sendify.Tracking.csproj" />
+</Solution>

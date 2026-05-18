@@ -1,0 +1,45 @@
+# Build output
+bin/
+obj/
+out/
+publish/
+artifacts/
+TestResults/
+*.trx
+*.coverage
+*.coveragexml
+coverage/
+
+# .NET user/machine files
+*.user
+*.rsuser
+*.suo
+*.userprefs
+*.DotSettings.user
+
+# IDE/editor
+.vs/
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Logs and temp
+*.log
+logs/
+tmp/
+temp/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Local config/secrets
+appsettings.Local.json
+appsettings.*.local.json
+.env
+.env.*
+
+# NuGet local cache folders (if created inside repo)
+packages/
