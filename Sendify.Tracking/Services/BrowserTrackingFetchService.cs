@@ -16,6 +16,7 @@ public sealed partial class BrowserTrackingFetchService(
     private const string StrategyName = "playwright-browser";
     private const string TrackingPageBaseUrl = "https://mydsv.dsv.com/app/tracking-public/";
     private const string PublicApiPath = "/nges-portal/api/public/tracking/v1";
+    private const int MaxRetryJitterMs = 250;
 
     public async Task<TrackingFetchResult> FetchAsync(TrackingFetchRequest request, CancellationToken cancellationToken = default)
     {
@@ -76,7 +77,8 @@ public sealed partial class BrowserTrackingFetchService(
 
             if (retryDelayMs > 0)
             {
-                await Task.Delay(retryDelayMs, cancellationToken);
+                var delayWithJitterMs = retryDelayMs + Random.Shared.Next(0, MaxRetryJitterMs + 1);
+                await Task.Delay(delayWithJitterMs, cancellationToken);
             }
         }
 
@@ -145,57 +147,24 @@ public sealed partial class BrowserTrackingFetchService(
             await page.WaitForTimeoutAsync(5000);
 
             // Distinguish anti-bot challenge from pure rate limit for clearer caller behavior.
-            if (captchaHeaderDetected || capturedStatus == 429)
-            {
-                var errorCode = captchaHeaderDetected
-                    ? TrackingFetchErrorCode.BlockedByAntiBot
-                    : TrackingFetchErrorCode.RateLimited;
-                var errorMessage = errorCode == TrackingFetchErrorCode.RateLimited
-                    ? "Tracking request was rate limited by upstream."
-                    : "Tracking request was challenged by anti-bot protection.";
-
-                logger.LogWarning(
-                    "Tracking fetch failed: {ErrorCode}. status={StatusCode} captcha={CaptchaHeader}",
-                    errorCode,
-                    capturedStatus,
-                    captchaHeaderDetected);
-
-                return new TrackingFetchResult
-                {
-                    CorrelationId = correlationId,
-                    Success = false,
-                    Strategy = StrategyName,
-                    ReferenceNumber = normalizedReference,
-                    ErrorCode = errorCode,
-                    ErrorMessage = errorMessage,
-                    HttpStatusCode = capturedStatus,
-                    CaptchaHeaderDetected = captchaHeaderDetected,
-                    FetchedAtUtc = DateTimeOffset.UtcNow
-                };
-            }
-
-            if (capturedStatus == 403)
-            {
-                // 403 usually indicates policy-based denial rather than temporary throttling.
-                return BuildFailure(
+            if (TryClassifyChallengeOrRateLimit(
                     normalizedReference,
-                    TrackingFetchErrorCode.AccessDenied,
-                    "Tracking request was denied by upstream (403).",
                     correlationId,
                     capturedStatus,
-                    captchaHeaderDetected);
+                    captchaHeaderDetected,
+                    out var challengeOrRateLimitResult))
+            {
+                return challengeOrRateLimitResult;
             }
 
-            if (capturedStatus is >= 500 and <= 599)
-            {
-                // Server-side 5xx is retriable according to ShouldRetry.
-                return BuildFailure(
+            if (TryClassifyHttpStatusFailure(
                     normalizedReference,
-                    TrackingFetchErrorCode.ServiceUnavailable,
-                    $"Tracking upstream returned server error ({capturedStatus}).",
                     correlationId,
                     capturedStatus,
-                    captchaHeaderDetected);
+                    captchaHeaderDetected,
+                    out var statusFailureResult))
+            {
+                return statusFailureResult;
             }
 
             var parsedData = await ParseDomAsync(page, normalizedReference);
@@ -217,18 +186,13 @@ public sealed partial class BrowserTrackingFetchService(
                     errorCode,
                     capturedStatus);
 
-                return new TrackingFetchResult
-                {
-                    CorrelationId = correlationId,
-                    Success = false,
-                    Strategy = StrategyName,
-                    ReferenceNumber = normalizedReference,
-                    ErrorCode = errorCode,
-                    ErrorMessage = message,
-                    HttpStatusCode = capturedStatus,
-                    CaptchaHeaderDetected = captchaHeaderDetected,
-                    FetchedAtUtc = DateTimeOffset.UtcNow
-                };
+                return BuildFailure(
+                    normalizedReference,
+                    errorCode,
+                    message,
+                    correlationId,
+                    capturedStatus,
+                    captchaHeaderDetected);
             }
 
             return new TrackingFetchResult
@@ -561,6 +525,78 @@ public sealed partial class BrowserTrackingFetchService(
             or TrackingFetchErrorCode.ServiceUnavailable
             or TrackingFetchErrorCode.UpstreamUnavailable
             or TrackingFetchErrorCode.Unknown;
+    }
+
+    private bool TryClassifyChallengeOrRateLimit(
+        string normalizedReference,
+        string correlationId,
+        int? capturedStatus,
+        bool captchaHeaderDetected,
+        out TrackingFetchResult failureResult)
+    {
+        failureResult = default!;
+        if (!captchaHeaderDetected && capturedStatus != 429)
+        {
+            return false;
+        }
+
+        var errorCode = captchaHeaderDetected
+            ? TrackingFetchErrorCode.BlockedByAntiBot
+            : TrackingFetchErrorCode.RateLimited;
+        var errorMessage = errorCode == TrackingFetchErrorCode.RateLimited
+            ? "Tracking request was rate limited by upstream."
+            : "Tracking request was challenged by anti-bot protection.";
+
+        logger.LogWarning(
+            "Tracking fetch failed: {ErrorCode}. status={StatusCode} captcha={CaptchaHeader}",
+            errorCode,
+            capturedStatus,
+            captchaHeaderDetected);
+
+        failureResult = BuildFailure(
+            normalizedReference,
+            errorCode,
+            errorMessage,
+            correlationId,
+            capturedStatus,
+            captchaHeaderDetected);
+
+        return true;
+    }
+
+    private static bool TryClassifyHttpStatusFailure(
+        string normalizedReference,
+        string correlationId,
+        int? capturedStatus,
+        bool captchaHeaderDetected,
+        out TrackingFetchResult failureResult)
+    {
+        failureResult = default!;
+        if (capturedStatus == 403)
+        {
+            failureResult = BuildFailure(
+                normalizedReference,
+                TrackingFetchErrorCode.AccessDenied,
+                "Tracking request was denied by upstream (403).",
+                correlationId,
+                capturedStatus,
+                captchaHeaderDetected);
+            return true;
+        }
+
+        if (capturedStatus is >= 500 and <= 599)
+        {
+            failureResult = BuildFailure(
+                normalizedReference,
+                TrackingFetchErrorCode.ServiceUnavailable,
+                $"Tracking upstream returned server error ({capturedStatus}).",
+                correlationId,
+                capturedStatus,
+                captchaHeaderDetected);
+            return true;
+        }
+
+        return false;
     }
 
     private static TrackingFetchErrorCode MapPlaywrightException(
